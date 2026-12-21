@@ -1,0 +1,13 @@
+
+streamlit
+ollama
+pymupdf
+python-docx
+pandas
+numpy
+sentence-transformers
+scikit-learn
+requests
+python-dotenv
+plotly
+groq
