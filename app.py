@@ -25,7 +25,8 @@ from modules.progress_dashboard import (
     calculate_progress,
     get_progress_message
 )
-
+from database.auth_ui import render_auth_page
+from database.auth import sign_out
 load_dotenv()
 
 st.set_page_config(
@@ -58,6 +59,139 @@ defaults = {
 for key, value in defaults.items():
     if key not in st.session_state:
         st.session_state[key] = value
+
+
+# ---------------- AUTHENTICATION CHECK ----------------
+
+if "auth_user" not in st.session_state:
+    render_auth_page()
+    st.stop()
+
+# ---------------- RESTORE SAVED USER DATA ----------------
+
+user = st.session_state.auth_user
+
+if not st.session_state.get("profile_loaded", False):
+
+    try:
+        from database.db_service import (
+            get_resume_analyses,
+            get_latest_skill_assessment,
+            get_learning_progress,
+            get_quiz_attempts,
+            get_interview_history,
+            get_eligibility_reports
+        )
+
+        client = st.session_state.supabase_client
+
+        # Restore resume analysis history
+        resume_records = get_resume_analyses(client, user)
+        st.session_state.saved_resume_analyses = resume_records
+
+        if resume_records:
+            latest_resume = resume_records[0]
+            st.session_state.resume_name = latest_resume.get(
+                "resume_name", ""
+            )
+            analysis_data = latest_resume.get("analysis") or {}
+
+            if isinstance(analysis_data, dict):
+                st.session_state.saved_resume_analysis = analysis_data.get(
+                    "text", ""
+                )
+
+                st.session_state.resume_text = analysis_data.get(
+                    "resume_text", ""
+                )
+            else:
+                st.session_state.saved_resume_analysis = analysis_data
+                st.session_state.resume_text = ""
+        # Restore latest skill assessment
+        assessment = get_latest_skill_assessment(client, user)
+
+        if assessment:
+            st.session_state.career_goal = assessment.get(
+                "career_goal", ""
+            )
+            st.session_state.matched_skills = (
+                assessment.get("matched_skills") or []
+            )
+            st.session_state.missing_skills = (
+                assessment.get("missing_skills") or []
+            )
+            st.session_state.readiness = assessment.get(
+                "readiness", 0
+            )
+
+        # Restore learning progress
+        progress_records = get_learning_progress(client, user)
+
+        st.session_state.completed_skills = [
+            item["skill_name"]
+            for item in progress_records
+            if item.get("completed")
+        ]
+
+        # Restore quiz results
+        quiz_records = get_quiz_attempts(client, user)
+
+        st.session_state.quiz_results = {}
+
+        for item in quiz_records:
+            skill = item["skill_name"]
+
+            if skill not in st.session_state.quiz_results:
+                st.session_state.quiz_results[skill] = {
+                    "answer": "",
+                    "correct": item["is_correct"]
+                }
+
+        # Restore interview history
+        interview_records = get_interview_history(client, user)
+
+        st.session_state.interview_history = [
+            {
+                "question": item["question"],
+                "answer": item["answer"],
+                "feedback": item["feedback"]
+            }
+            for item in reversed(interview_records)
+        ]
+
+        # Restore latest eligibility report
+        eligibility_records = get_eligibility_reports(client, user)
+
+        if eligibility_records:
+            st.session_state.career_eligibility_result = (
+                eligibility_records[0]["report"]
+            )
+
+        st.session_state.profile_loaded = True
+
+    except Exception as error:
+        st.warning(f"Could not restore saved data: {error}")
+
+
+# ---------------- USER SIDEBAR ----------------
+
+st.sidebar.success(
+    f"Logged in: {user.email}"
+)
+
+if st.sidebar.button("Logout", use_container_width=True):
+    try:
+        sign_out(st.session_state.supabase_client)
+    finally:
+        for key in [
+            "auth_user",
+            "supabase_client",
+            "profile_loaded"
+        ]:
+            st.session_state.pop(key, None)
+
+        st.rerun()
+
 
 # ---------------- HEADER ----------------
 
@@ -149,6 +283,22 @@ elif selected_module == "Resume Analyzer":
 
                     st.session_state.resume_text = resume_text
                     st.session_state.resume_name = uploaded_file.name
+                    # Save resume analysis to Supabase
+                    try:
+                        from database.db_service import save_resume_analysis
+
+                        save_resume_analysis(
+                            st.session_state.supabase_client,
+                            st.session_state.auth_user,
+                            uploaded_file.name,
+                            analysis,
+                            resume_text
+                        )
+
+                        st.success("Resume analysis saved to your account!")
+
+                    except Exception as error:
+                        st.warning(f"Resume analyzed, but saving failed: {error}")
 
                     # Reset previous analysis for a new resume
                     st.session_state.missing_skills = []
@@ -210,6 +360,25 @@ elif selected_module == "Skill Gap Analysis":
             st.session_state.missing_skills = missing
             st.session_state.career_goal = career_goal
             st.session_state.readiness = readiness
+            # Save skill assessment to Supabase
+            try:
+                from database.db_service import save_skill_assessment
+
+                save_skill_assessment(
+                    st.session_state.supabase_client,
+                    st.session_state.auth_user,
+                    career_goal,
+                    matched,
+                    missing,
+                    readiness
+                )
+
+                st.success("Skill assessment saved to your account!")
+
+            except Exception as error:
+                st.warning(
+                    f"Assessment calculated, but saving failed: {error}"
+                )
 
             st.session_state.learning_path = generate_learning_path(
                 missing
@@ -321,8 +490,32 @@ elif selected_module == "Learning Path":
                     if checked and not is_completed:
                         st.session_state.completed_skills.append(skill)
 
+                        try:
+                            from database.db_service import save_learning_progress
+
+                            save_learning_progress(
+                                st.session_state.supabase_client,
+                                st.session_state.auth_user,
+                                skill,
+                                True
+                            )
+                        except Exception as error:
+                            st.warning(f"Could not save learning progress: {error}")
+
                     elif not checked and is_completed:
                         st.session_state.completed_skills.remove(skill)
+
+                        try:
+                            from database.db_service import save_learning_progress
+
+                            save_learning_progress(
+                                st.session_state.supabase_client,
+                                st.session_state.auth_user,
+                                skill,
+                                False
+                            )
+                        except Exception as error:
+                            st.warning(f"Could not save learning progress: {error}")
 
             completed = len(st.session_state.completed_skills)
 
@@ -430,6 +623,20 @@ elif selected_module == "Learning Hub":
                     "answer": answer,
                     "correct": correct
                 }
+
+                # Save quiz attempt to Supabase
+                try:
+                    from database.db_service import save_quiz_attempt
+
+                    save_quiz_attempt(
+                        st.session_state.supabase_client,
+                        st.session_state.auth_user,
+                        selected_skill,
+                        correct
+                    )
+
+                except Exception as error:
+                    st.warning(f"Quiz result could not be saved: {error}")
 
                 if correct:
                     st.success("Correct answer! Well done.")
@@ -604,6 +811,21 @@ elif selected_module == "Mock Interviews":
                             "answer": answer,
                             "feedback": feedback
                         })
+                        # Save interview response to Supabase
+                        try:
+                            from database.db_service import save_interview_history
+
+                            save_interview_history(
+                                st.session_state.supabase_client,
+                                st.session_state.auth_user,
+                                st.session_state.career_goal,
+                                st.session_state.interview_current_question,
+                                answer,
+                                feedback
+                            )
+
+                        except Exception as error:
+                            st.warning(f"Interview history could not be saved: {error}")
 
                         st.session_state.interview_current_question = ""
 
@@ -694,6 +916,23 @@ elif selected_module == "Career Eligibility":
                     )
 
                 st.session_state.career_eligibility_result = assessment
+                # Save eligibility report to Supabase
+                try:
+                    from database.db_service import save_eligibility_report
+
+                    save_eligibility_report(
+                        st.session_state.supabase_client,
+                        st.session_state.auth_user,
+                        st.session_state.career_goal,
+                        assessment
+                    )
+
+                    st.success("Eligibility report saved to your account!")
+
+                except Exception as error:
+                    st.warning(
+                        f"Report generated, but saving failed: {error}"
+                    )
 
             except Exception as e:
                 st.error(f"Eligibility assessment failed: {e}")
